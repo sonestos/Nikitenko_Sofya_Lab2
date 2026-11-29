@@ -138,22 +138,31 @@ class ApartmentCleaner(TransformerMixin, BaseEstimator):
     def __init__(
         self, house_mapping=HOUSE_MAPPING, room_map=ROOM_MAP,
         area_strategy="room_bounds", living_area_method="remaining_share",
+        include_max_tenants=True,
     ):
         self.house_mapping = house_mapping
         self.room_map = room_map
         self.area_strategy = area_strategy
         self.living_area_method = living_area_method
+        self.include_max_tenants = include_max_tenants
+
+    def _numeric_features(self):
+        numeric = RAW_NUMERIC_FEATURES.copy()
+        if not self.include_max_tenants:
+            numeric.remove("max_tenants")
+        return numeric
 
     def get_feature_names_out(self, input_features=None):
         check_is_fitted(self, "group_fills_")
-        columns = RAW_NUMERIC_FEATURES + CATEGORICAL_FEATURES + AREA_AND_METRO_FLAGS
+        columns = self._numeric_features() + CATEGORICAL_FEATURES + AREA_AND_METRO_FLAGS
         return pd.Index(columns).to_numpy(dtype=object)
 
     def _normalize(self, X):
         if self.area_strategy == "ignore_living":
             X = X.assign(living_area=float("nan"))
-        data = X.loc[:, RAW_NUMERIC_FEATURES + CATEGORICAL_FEATURES].copy()
-        for column in RAW_NUMERIC_FEATURES + ["balcony"]:
+        numeric = self._numeric_features()
+        data = X.loc[:, numeric + CATEGORICAL_FEATURES].copy()
+        for column in numeric + ["balcony"]:
             data[column] = pd.to_numeric(data[column], errors="coerce").astype(float)
         for column in CATEGORICAL_FEATURES:
             if column != "balcony":
@@ -313,7 +322,6 @@ class ApartmentCleaner(TransformerMixin, BaseEstimator):
             "ceiling_decade": _group_stat(data["ceiling_height"], decades),
             "ceiling_house": _group_stat(data["ceiling_height"], data["house_type"]),
             "furniture": _group_stat(data["furniture"], data["renovation"], "mode"),
-            "max_tenants": _group_stat(data["max_tenants"], data["rooms"], "mode"),
             "total_area": _group_stat(data["total_area"], data["rooms"]),
             "kitchen_area": _group_stat(data["kitchen_area"], data["rooms"]),
         }
@@ -321,7 +329,11 @@ class ApartmentCleaner(TransformerMixin, BaseEstimator):
             ["year_built", "floors_total", "floor", "ceiling_height", "total_area",
              "kitchen_area", "distance_to_center_km"]
         ].median()
-        self.modes_ = data[["max_tenants", "furniture", "elevator", "appliances", "pets_allowed"]].mode().iloc[0]
+        mode_columns = ["furniture", "elevator", "appliances", "pets_allowed"]
+        if self.include_max_tenants:
+            self.group_fills_["max_tenants"] = _group_stat(data["max_tenants"], data["rooms"], "mode")
+            mode_columns.append("max_tenants")
+        self.modes_ = data[mode_columns].mode().iloc[0]
         return self
 
     def transform(self, X):
@@ -349,8 +361,9 @@ class ApartmentCleaner(TransformerMixin, BaseEstimator):
         )
         furniture = data["furniture"].fillna(data["renovation"].map(fill["furniture"]))
         data["furniture"] = furniture.fillna(modes["furniture"])
-        tenants = data["max_tenants"].fillna(rooms.map(fill["max_tenants"]))
-        data["max_tenants"] = tenants.fillna(modes["max_tenants"])
+        if self.include_max_tenants:
+            tenants = data["max_tenants"].fillna(rooms.map(fill["max_tenants"]))
+            data["max_tenants"] = tenants.fillna(modes["max_tenants"])
 
         data["total_area"] = data["total_area"].fillna(rooms.map(fill["total_area"])).fillna(medians["total_area"])
         kitchen = self._studio_kitchen(data)
@@ -415,7 +428,10 @@ class LivingAreaFiller(TransformerMixin, BaseEstimator):
         return data
 
 
-def build_preprocessor(cleaner, living_area_method="remaining_share", *, feature_set="full"):
+def build_preprocessor(
+    cleaner, living_area_method="remaining_share", *, feature_set="full",
+    include_max_tenants=True,
+):
     if living_area_method not in {"remaining_share", "median"}:
         raise ValueError(f"Unknown living-area method: {living_area_method}")
     if feature_set == "full":
@@ -428,7 +444,11 @@ def build_preprocessor(cleaner, living_area_method="remaining_share", *, feature
         categorical = COMPACT_CATEGORICAL_FEATURES
     else:
         raise ValueError(f"Unknown feature set: {feature_set}")
-    cleaner = clone(cleaner).set_params(living_area_method=living_area_method)
+    if not include_max_tenants and "max_tenants" in numeric:
+        numeric.remove("max_tenants")
+    cleaner = clone(cleaner).set_params(
+        living_area_method=living_area_method, include_max_tenants=include_max_tenants,
+    )
     steps = [("clean", cleaner)]
     if cleaner.area_strategy == "ignore_living":
         if "living_area" in numeric:
