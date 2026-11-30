@@ -1,4 +1,3 @@
-"""Read and reproduce the apartment listing split used in both notebooks."""
 
 import pandas as pd
 from sklearn.model_selection import train_test_split
