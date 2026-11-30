@@ -3,9 +3,10 @@
 import pandas as pd
 from sklearn.base import BaseEstimator, TransformerMixin, clone
 from sklearn.compose import ColumnTransformer
+from sklearn.impute import SimpleImputer
 from sklearn.neighbors import NearestNeighbors
 from sklearn.pipeline import Pipeline
-from sklearn.preprocessing import OneHotEncoder, StandardScaler
+from sklearn.preprocessing import FunctionTransformer, OneHotEncoder, StandardScaler
 from sklearn.utils.validation import check_is_fitted
 
 
@@ -43,8 +44,8 @@ RAW_NUMERIC_FEATURES = [
     "living_area", "kitchen_area", "ceiling_height", "appliances",
     "metro_distance_m", "distance_to_center_km", "pets_allowed", "max_tenants",
 ]
-AREA_AND_METRO_FLAGS = ["metro_distance_unknown", "kitchen_area_missing"]
-NUMERIC_FEATURES = RAW_NUMERIC_FEATURES + AREA_AND_METRO_FLAGS
+METRO_FLAGS = ["metro_distance_unknown"]
+NUMERIC_FEATURES = RAW_NUMERIC_FEATURES + METRO_FLAGS
 CATEGORICAL_FEATURES = [
     "district", "house_type", "rooms", "renovation", "furniture",
     "balcony", "parking", "seller_type",
@@ -139,12 +140,18 @@ class ApartmentCleaner(TransformerMixin, BaseEstimator):
         self, house_mapping=HOUSE_MAPPING, room_map=ROOM_MAP,
         area_strategy="room_bounds", living_area_method="remaining_share",
         include_max_tenants=True,
+        neutral_metro_distance=False,
+        fill_district_by_center=False,
+        metro_unknown_value=99999,
     ):
         self.house_mapping = house_mapping
         self.room_map = room_map
         self.area_strategy = area_strategy
         self.living_area_method = living_area_method
         self.include_max_tenants = include_max_tenants
+        self.neutral_metro_distance = neutral_metro_distance
+        self.fill_district_by_center = fill_district_by_center
+        self.metro_unknown_value = metro_unknown_value
 
     def _numeric_features(self):
         numeric = RAW_NUMERIC_FEATURES.copy()
@@ -154,7 +161,7 @@ class ApartmentCleaner(TransformerMixin, BaseEstimator):
 
     def get_feature_names_out(self, input_features=None):
         check_is_fitted(self, "group_fills_")
-        columns = self._numeric_features() + CATEGORICAL_FEATURES + AREA_AND_METRO_FLAGS
+        columns = self._numeric_features() + CATEGORICAL_FEATURES + METRO_FLAGS
         return pd.Index(columns).to_numpy(dtype=object)
 
     def _normalize(self, X):
@@ -172,8 +179,9 @@ class ApartmentCleaner(TransformerMixin, BaseEstimator):
         data["house_type"] = house.map(self.house_mapping).fillna(house)
 
         metro = data["metro_distance_m"]
-        data["metro_distance_unknown"] = (metro.isna() | metro.eq(99999)).astype(int)
-        data["metro_distance_m"] = metro.mask(metro.eq(99999))
+        metro_unknown = metro.isna() | metro.isin([99999, -1])
+        data["metro_distance_unknown"] = metro_unknown.astype(int)
+        data["metro_distance_m"] = metro.mask(metro_unknown)
         ceiling = data["ceiling_height"]
         data["ceiling_height"] = ceiling.where(ceiling.gt(0) & ceiling.le(4))
 
@@ -181,7 +189,6 @@ class ApartmentCleaner(TransformerMixin, BaseEstimator):
         data["floor"] = floor.where(floor.ge(1) & floor.le(data["floors_total"]))
         for column in AREA_COLUMNS + ["kitchen_area"]:
             data[column] = data[column].where(data[column].gt(0))
-        data["kitchen_area_missing"] = data["kitchen_area"].isna().astype(int)
         return data
 
     def _mask_area_outliers(self, data, protected=None):
@@ -334,6 +341,15 @@ class ApartmentCleaner(TransformerMixin, BaseEstimator):
             self.group_fills_["max_tenants"] = _group_stat(data["max_tenants"], data["rooms"], "mode")
             mode_columns.append("max_tenants")
         self.modes_ = data[mode_columns].mode().iloc[0]
+        if self.fill_district_by_center:
+            districts = data["district"].mask(data["district"].eq(UNKNOWN))
+            center_band = data["distance_to_center_km"].floordiv(1)
+            self.district_by_center_ = _group_stat(districts, center_band, "mode").sort_index()
+            district_modes = districts.mode()
+            self.district_mode_ = district_modes.iloc[0] if not district_modes.empty else UNKNOWN
+        if self.neutral_metro_distance:
+            known_distance = data["metro_distance_m"].dropna()
+            self.metro_distance_fill_ = known_distance.mean() if not known_distance.empty else 0.0
         return self
 
     def transform(self, X):
@@ -378,8 +394,15 @@ class ApartmentCleaner(TransformerMixin, BaseEstimator):
             predicted = candidate.where(candidate.gt(0), fallback).clip(upper=available)
             data["living_area"] = data["living_area"].fillna(predicted)
 
-        data["metro_distance_m"] = data["metro_distance_m"].fillna(medians.get("metro_distance_m", 99999))
+        metro_fill = self.metro_distance_fill_ if self.neutral_metro_distance else self.metro_unknown_value
+        data["metro_distance_m"] = data["metro_distance_m"].fillna(metro_fill)
         data["distance_to_center_km"] = data["distance_to_center_km"].fillna(medians["distance_to_center_km"])
+        if self.fill_district_by_center and not self.district_by_center_.empty:
+            missing_district = data["district"].isna() | data["district"].eq(UNKNOWN)
+            center_band = data.loc[missing_district, "distance_to_center_km"].floordiv(1)
+            nearest = self.district_by_center_.reindex(center_band, method="nearest")
+            data.loc[missing_district, "district"] = nearest.to_numpy()
+            data["district"] = data["district"].fillna(self.district_mode_)
         for column in ["elevator", "appliances", "pets_allowed"]:
             data[column] = data[column].fillna(modes[column])
         data["balcony"] = data["balcony"].map(lambda count: f"{count:g}", na_action="ignore")
@@ -428,9 +451,27 @@ class LivingAreaFiller(TransformerMixin, BaseEstimator):
         return data
 
 
+def _add_apartment_features(data, *, features):
+    data = data.copy()
+    if "living_area_per_room" in features:
+        rooms = _room_counts(data["rooms"]).clip(lower=1)
+        data["living_area_per_room"] = data["living_area"].div(rooms)
+    if "apartment_volume" in features:
+        data["apartment_volume"] = data["total_area"] * data["ceiling_height"]
+    if "room_count" in features:
+        data["room_count"] = _room_counts(data["rooms"]).clip(lower=1)
+    return data
+
+
+def _apartment_feature_names(transformer, input_features):
+    return [*input_features, *transformer.kw_args["features"]]
+
+
 def build_preprocessor(
     cleaner, living_area_method="remaining_share", *, feature_set="full",
     include_max_tenants=True,
+    engineered_features=(), drop_features=(), underground_parking_only=False,
+    two_balconies_only=False, neutral_metro_distance=False,
 ):
     if living_area_method not in {"remaining_share", "median"}:
         raise ValueError(f"Unknown living-area method: {living_area_method}")
@@ -448,6 +489,7 @@ def build_preprocessor(
         numeric.remove("max_tenants")
     cleaner = clone(cleaner).set_params(
         living_area_method=living_area_method, include_max_tenants=include_max_tenants,
+        neutral_metro_distance=neutral_metro_distance,
     )
     steps = [("clean", cleaner)]
     if cleaner.area_strategy == "ignore_living":
@@ -455,10 +497,43 @@ def build_preprocessor(
             numeric.remove("living_area")
     elif living_area_method == "median":
         steps.append(("living_area", LivingAreaFiller()))
+    if engineered_features:
+        steps.append(("engineered", FunctionTransformer(
+            _add_apartment_features, kw_args={"features": engineered_features},
+            feature_names_out=_apartment_feature_names,
+        )))
+    numeric = [name for name in [*numeric, *engineered_features] if name not in drop_features]
+    categorical = [name for name in categorical if name not in drop_features]
+    if underground_parking_only and "parking" in categorical:
+        categorical.remove("parking")
+        parking_encoder = (
+            "underground_parking",
+            OneHotEncoder(categories=[["подземная"]], handle_unknown="ignore", sparse_output=False),
+            ["parking"],
+        )
+    else:
+        parking_encoder = None
+    nullable_numeric = [name for name in ("living_area_per_room", "room_count") if name in numeric]
+    numeric = [name for name in numeric if name not in nullable_numeric]
     transformers = [
             ("numeric", StandardScaler(), numeric),
             ("categorical", OneHotEncoder(handle_unknown="ignore", sparse_output=False), categorical),
     ]
+    if parking_encoder is not None:
+        transformers.append(parking_encoder)
+    if two_balconies_only and "balcony" in categorical:
+        categorical.remove("balcony")
+        transformers.append((
+            "two_balconies",
+            OneHotEncoder(categories=[["2"]], handle_unknown="ignore", sparse_output=False),
+            ["balcony"],
+        ))
+    for name in nullable_numeric:
+        strategy = "most_frequent" if name == "room_count" else "median"
+        transformers.append((name, Pipeline([
+            ("fill", SimpleImputer(strategy=strategy, keep_empty_features=True)),
+            ("scale", StandardScaler()),
+        ]), [name]))
     if feature_set != "full":
         transformers.append((
             "selected_categories",
